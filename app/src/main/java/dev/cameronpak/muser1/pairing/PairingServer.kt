@@ -50,6 +50,7 @@ class PairingServer(
     private var subscribed = false
     private val namePreferences = context.getSharedPreferences("pairing-bluetooth", Context.MODE_PRIVATE)
     @Volatile private var running = false
+    @Volatile private var multipleAdvertisementSupported = false
 
     @Synchronized fun start(): Boolean {
         if (running) return true
@@ -62,11 +63,18 @@ class PairingServer(
         return try {
             manager = context.getSystemService(BluetoothManager::class.java)
             val adapter = manager?.adapter
-            if (adapter == null || !adapter.isEnabled || !adapter.isMultipleAdvertisementSupported) {
-                onStatus("Bluetooth LE peripheral mode is unavailable")
+            if (adapter == null || !adapter.isEnabled) {
+                onStatus("Bluetooth off or unavailable")
                 false
             } else {
-                server = manager!!.openGattServer(context, callback) ?: return false
+                // DeskPanel (PX30) reports isMultipleAdvertisementSupported=false, but some
+                // chipsets still allow a single advertisement. Don't gate on the flag: try
+                // bluetoothLeAdvertiser and surface the real result on screen instead.
+                multipleAdvertisementSupported = adapter.isMultipleAdvertisementSupported
+                server = manager!!.openGattServer(context, callback) ?: run {
+                    onStatus("BLE GATT server unavailable")
+                    return false
+                }
                 val service = BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
                 val rx = BluetoothGattCharacteristic(RX_UUID,
                     BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
@@ -78,12 +86,14 @@ class PairingServer(
                         BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE))
                 }
                 service.addCharacteristic(rx); service.addCharacteristic(tx)
-                advertiser = adapter.bluetoothLeAdvertiser ?: run { close(); return false }
+                advertiser = adapter.bluetoothLeAdvertiser ?: run {
+                    close(); onStatus("BLE advertiser unavailable"); return false
+                }
                 // Android advertises only the adapter's local name. Restore it after the pairing window.
                 if (!namePreferences.contains("previous")) namePreferences.edit().putString("previous", adapter.name).commit()
-                if (!adapter.setName(identity.bleName)) { close(); return false }
+                if (!adapter.setName(identity.bleName)) { close(); onStatus("Bluetooth rename failed"); return false }
                 running = true
-                if (!server!!.addService(service)) { close(); return false }
+                if (!server!!.addService(service)) { close(); onStatus("Bluetooth service failed"); return false }
                 onStatus("Opening pairing")
                 true
             }
@@ -110,9 +120,17 @@ class PairingServer(
     }
 
     private val advertiseCallback = object : AdvertiseCallback() {
-        override fun onStartFailure(errorCode: Int) { onStatus("Bluetooth advertising failed ($errorCode)"); close() }
-        override fun onStartSuccess(settingsInEffect: AdvertiseSettings) { onStatus("Pairing as ${identity.bleName}") }
+        override fun onStartFailure(errorCode: Int) {
+            onStatus("Advertise failed $errorCode" + singleAdvSuffix()); close()
+        }
+        override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
+            onStatus("Advertising as ${identity.bleName}" + singleAdvSuffix())
+        }
     }
+
+    // Marks results from chipsets that claim no multi-advertisement support (e.g. DeskPanel),
+    // so a photo of the screen shows whether the single-advertisement test path was used.
+    private fun singleAdvSuffix() = if (multipleAdvertisementSupported) "" else " (single-adv test)"
 
     private val callback = object : BluetoothGattServerCallback() {
         override fun onServiceAdded(status: Int, service: BluetoothGattService) {
@@ -125,7 +143,12 @@ class PairingServer(
                         .setConnectable(true).setTimeout(0).setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM).build()
                     val data = AdvertiseData.Builder().addServiceUuid(ParcelUuid(SERVICE_UUID)).setIncludeDeviceName(false).build()
                     val scan = AdvertiseData.Builder().setIncludeDeviceName(true).build()
-                    advertiser?.startAdvertising(settings, data, scan, advertiseCallback)
+                    try {
+                        advertiser?.startAdvertising(settings, data, scan, advertiseCallback)
+                            ?: run { onStatus("BLE advertiser unavailable"); close() }
+                    } catch (e: Exception) {
+                        onStatus("Advertise failed ${e.javaClass.simpleName}" + singleAdvSuffix()); close()
+                    }
                 }
             }
         }

@@ -21,6 +21,8 @@ import android.view.WindowManager
 import android.widget.TextView
 import dev.cameronpak.muser1.pairing.PairingServer
 import dev.cameronpak.muser1.transport.MuseConnection
+import dev.cameronpak.muser1.transport.PayloadDiagnostics
+import java.io.File
 import kotlinx.coroutines.*
 
 class MainActivity : Activity() {
@@ -41,6 +43,9 @@ class MainActivity : Activity() {
     private var controls: AlertDialog? = null
     private var clearDialog: AlertDialog? = null
     private var transcriptPending = false
+    private val payloadDiag = mutableListOf<PayloadDiagnostics.Summary>()
+    private val diagLock = Any()
+    private var tokenImportMessage: String? = null
     private val history = mutableListOf<ConversationTurn>()
     private var activeTurn: ConversationTurn? = null
     private var historyLoaded = false
@@ -70,7 +75,8 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         volumeControlStream = AudioManager.STREAM_MUSIC
-        screen = MuseScreen(this, ::beginRecording, ::finishRecording, ::showControls, ::confirmClearHistory)
+        screen = MuseScreen(this, ::beginRecording, ::finishRecording, ::showControls, ::confirmClearHistory,
+            ::openTokenFilePicker)
         status = screen.status
         message = screen.message
         setContentView(screen)
@@ -149,24 +155,69 @@ class MainActivity : Activity() {
     private fun showControls() {
         if (recording || controls?.isShowing == true || clearDialog?.isShowing == true) return
         val paired = store.credentials() != null
+        val autostart = Autostart.isEnabled(this)
         controls = AlertDialog.Builder(this)
             .setTitle("Device controls")
             .setItems(arrayOf(if (paired) "Reconnect to Muse" else "Pair with Muse", "Android settings",
-                "Return to idle", "Show conversation", "Side button settings")) { _, item ->
+                "Return to idle", "Show conversation", "Side button settings",
+                "Autostart on boot: " + if (autostart) "On" else "Off")) { _, item ->
                 when (item) {
                     0 -> if (paired) { disconnect(); connect() } else startPairing()
                     1 -> startActivity(Intent(Settings.ACTION_SETTINGS))
                     2 -> screen.showIdle()
                     3 -> if (hasConversation) renderConversation()
                     4 -> startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    5 -> {
+                        Autostart.setEnabled(this, !autostart)
+                        screen.showNotice("Autostart on boot is now " +
+                            if (!autostart) "ON. Muse DeskPanel will open after a reboot."
+                            else "OFF. Muse DeskPanel will not open after a reboot.")
+                    }
                 }
             }
             .setNegativeButton("Back to Muse", null)
             .show()
     }
 
+    private fun diagnosticsText(): String? {
+        if (payloadDiag.isEmpty()) return null
+        val events = payloadDiag.map { it.event }.distinct()
+        val latest = listOf("message.assistant", "delta.message_done", "delta.message_start")
+            .firstNotNullOfOrNull { name -> payloadDiag.lastOrNull { it.event == name } }
+            ?: payloadDiag.lastOrNull { !it.event.startsWith("stream:") }
+        val mediaEvents = payloadDiag.filter { it.mediaFound }.map { it.event }.distinct()
+        val audioPaths = payloadDiag.flatMap { it.audioPaths }.distinct()
+        return buildString {
+            append("Events: ").append(events.joinToString(", "))
+            latest?.let { append("\nLatest assistant payload: ").append(it.text.take(650)) }
+            append("\nMedia/image keys: ")
+            append(if (mediaEvents.isEmpty()) "none seen \u2014 text-only payload so far"
+                   else "FOUND in " + mediaEvents.joinToString(", "))
+            append("\nAudio keys: ")
+            append(if (audioPaths.isEmpty()) "none seen \u2014 no server-audio fields"
+                   else "FOUND: " + audioPaths.take(8).joinToString(", "))
+        }
+    }
+
+    private fun receiveDiagnostics(summary: PayloadDiagnostics.Summary) {
+        if (payloadDiag.size < 64) payloadDiag.add(summary)
+        scope.launch(Dispatchers.IO) {
+            try {
+                val dir = getExternalFilesDir(null) ?: filesDir
+                val file = File(dir, "payload-diagnostics.txt")
+                synchronized(diagLock) {
+                    val line = System.currentTimeMillis().toString() + " " + summary.text +
+                        " media=" + summary.mediaFound + " audio=" + summary.audioFound +
+                        (if (summary.audioPaths.isEmpty()) "" else " audioPaths=" + summary.audioPaths.joinToString(",")) + "\n"
+                    if (file.length() > 256 * 1024) file.writeText(line) else file.appendText(line)
+                }
+            } catch (_: Exception) { /* diagnostics must never break a reply */ }
+        }
+        if (hasConversation && !recording) renderConversation()
+    }
+
     private fun renderConversation() {
-        screen.showConversation(history, transcriptPending)
+        screen.showConversation(history, transcriptPending, diagnosticsText())
         screen.setHistoryState(hasConversation, historyLoaded && !recording && !sending)
     }
 
@@ -202,21 +253,70 @@ class MainActivity : Activity() {
             store.importPendingToken()
             if (store.credentials() == null) {
                 updateStatus("NOT PAIRED")
-                if (hasConversation) renderConversation()
-                else screen.showNotice(if (store.sdkToken() == null) "SDK token needed.\nThen pair with Muse on your phone."
+                val needsToken = store.sdkToken() == null
+                screen.setImportTokenVisible(needsToken)
+                val importMessage = tokenImportMessage.also { tokenImportMessage = null }
+                if (importMessage != null && !hasConversation) screen.showNotice(importMessage)
+                else if (hasConversation) renderConversation()
+                else screen.showNotice(if (needsToken) "SDK token needed.\nSend a token text file to this panel, then tap Import token file."
                     else "Hold the empty background, choose Pair with Muse, then add a gadget on your phone.")
                 if (pairingRequested && getSystemService(android.bluetooth.BluetoothManager::class.java).adapter.isEnabled) startPairing()
-            } else if (connection == null) connect()
+            } else {
+                screen.setImportTokenVisible(false)
+                if (connection == null) connect()
+            }
         } catch (_: Exception) { updateStatus("SECURE STORAGE ERROR"); screen.showNotice("Couldn't open the device credentials.") }
     }
 
+    /** DeskPanel: import the SDK token from a text file the user transferred to the panel. */
+    private fun openTokenFilePicker() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "text/plain"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("text/plain", "application/octet-stream"))
+        }
+        try { startActivityForResult(intent, TOKEN_FILE_REQUEST) }
+        catch (_: Exception) {
+            screen.showNotice("No file picker is available on this panel.\nInstall a file manager, then try again.")
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != TOKEN_FILE_REQUEST) return
+        val uri = data?.data
+        if (resultCode != RESULT_OK || uri == null) {
+            tokenImportMessage = "No file chosen.\nTap Import token file and pick the token text file."
+            return
+        }
+        tokenImportMessage = try {
+            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: throw IllegalArgumentException("unreadable")
+            require(bytes.size <= 16384) { "too large" }
+            store.importToken(String(bytes, Charsets.UTF_8))
+            "SDK token imported.\n\nHold the empty background, choose Pair with Muse, then add a gadget on your phone.\n\nYou can delete the token file now."
+        } catch (_: Exception) {
+            "That file couldn't be imported.\nMake sure it contains only the SDK token, then tap Import token file and try again."
+        }
+    }
+
     private fun startPairing() {
-        if (store.sdkToken() == null) { screen.showNotice("Install your SDK token securely over USB first."); return }
+        if (store.sdkToken() == null) {
+            screen.setImportTokenVisible(true)
+            screen.showNotice("Import your SDK token first.\nSend a token text file to this panel, then tap Import token file.")
+            return
+        }
         if (store.credentials() != null) { connect(); return }
         pairingRequested = true
-        val needed = arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE)
-            .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (needed.isNotEmpty()) { requestPermissions(needed.toTypedArray(), 2); return }
+        // BLUETOOTH_CONNECT/ADVERTISE are API 31+ runtime permissions. On API <31
+        // (DeskPanel is API 27) they don't exist: checkSelfPermission returns DENIED
+        // and requestPermissions auto-denies silently, so pairing would never start.
+        // Legacy BLUETOOTH/BLUETOOTH_ADMIN install-time permissions cover older APIs.
+        if (Build.VERSION.SDK_INT >= 31) {
+            val needed = arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE)
+                .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+            if (needed.isNotEmpty()) { requestPermissions(needed.toTypedArray(), 2); return }
+        }
         if (!getSystemService(android.bluetooth.BluetoothManager::class.java).adapter.isEnabled) {
             updateStatus("TURN ON BLUETOOTH"); startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)); return
         }
@@ -227,7 +327,7 @@ class MainActivity : Activity() {
         }, { value -> runOnUiThread { updateStatus(value.replace('_', ' ').uppercase()) } })
         if (pairing!!.start()) {
             pairingRequested = false
-            screen.showNotice("In Muse on your phone, add a gadget.\n\nChoose ${store.identity.bleName}.\n\nThis r1 uses its current Wi-Fi connection.")
+            screen.showNotice("In Muse on your phone, add a gadget.\n\nChoose ${store.identity.bleName}.\n\nDeskPanel uses its current Wi-Fi connection.")
             pairingWindow = scope.launch { delay(120_000); if (store.credentials() == null) { pairing?.close(); pairing = null; updateStatus("PAIRING CLOSED") } }
         }
     }
@@ -254,6 +354,9 @@ class MainActivity : Activity() {
             { text -> runOnUiThread {
                 if (connection !== current || recording) return@runOnUiThread
                 receiveTranscript(text)
+            } },
+            { summary -> runOnUiThread {
+                if (connection === current) receiveDiagnostics(summary)
             } })
         connection = current
         scope.launch {
@@ -305,7 +408,7 @@ class MainActivity : Activity() {
     internal fun beginSideButtonRecording(): Boolean {
         when {
             !hasWindowFocus() || controls?.isShowing == true || clearDialog?.isShowing == true ->
-                sideButtonNotice("Close the dialog, then hold the side button to talk.")
+                sideButtonNotice("Close the dialog, then hold the character to talk.")
             !historyLoaded -> sideButtonNotice("Display history is still loading. Try holding again in a moment.")
             recording -> sideButtonNotice("A recording is already in progress.")
             sending -> sideButtonNotice("Muse is still preparing your reply. Try holding again after it arrives.")
@@ -319,7 +422,7 @@ class MainActivity : Activity() {
     internal fun adjustMediaVolume(steps: Int) {
         val audio = getSystemService(AudioManager::class.java)
         val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-        val min = audio.getStreamMinVolume(AudioManager.STREAM_MUSIC)
+        val min = if (Build.VERSION.SDK_INT >= 28) audio.getStreamMinVolume(AudioManager.STREAM_MUSIC) else 0
         val current = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
         audio.setStreamVolume(AudioManager.STREAM_MUSIC, (current.toLong() + steps).coerceIn(min.toLong(), max.toLong()).toInt(), 0)
         screen.showVolume(audio.getStreamVolume(AudioManager.STREAM_MUSIC), max)
@@ -371,6 +474,7 @@ class MainActivity : Activity() {
     }
 
     private fun startVoiceTurn() {
+        payloadDiag.clear()
         activeTurn = ConversationTurn().also { history.add(it) }
         sending = true; transcriptPending = true
         historyStore.save(history)
@@ -447,6 +551,7 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        private const val TOKEN_FILE_REQUEST = 3
         internal var foreground: MainActivity? = null
             private set
     }

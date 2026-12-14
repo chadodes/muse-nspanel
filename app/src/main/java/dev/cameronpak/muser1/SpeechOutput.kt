@@ -33,7 +33,10 @@ internal class SpeechOutput(context: Context, private val onState: (String) -> U
         if (closed) return
         if (result != TextToSpeech.SUCCESS) { fail("SPEECH UNAVAILABLE"); return }
         if (engine.setLanguage(Locale.US) < 0) { fail("VOICE NEEDS DOWNLOAD"); return }
-        engine.voices?.firstOrNull { it.locale == Locale.US && !it.isNetworkConnectionRequired }?.let { engine.voice = it }
+        // DeskPanel: do not override with the first US voice found — that
+        // ignores the voice the user picked in the engine's own settings
+        // (e.g. RHVoice SLT vs BDL). setLanguage leaves the engine's
+        // configured default voice for the locale in place.
         engine.setAudioAttributes(attributes)
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(id: String?) { handler.post { if (id in active) onState("MUSE IS SPEAKING") } }

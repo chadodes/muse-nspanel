@@ -3,6 +3,7 @@ package dev.cameronpak.muser1
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.*
+import android.graphics.drawable.GradientDrawable
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
@@ -27,6 +28,7 @@ internal class MuseScreen(
     onRelease: (Boolean) -> Unit,
     onControls: () -> Unit,
     onClearHistory: () -> Unit = {},
+    onImportToken: () -> Unit = {},
 ) : FrameLayout(context) {
     private val background = Color.rgb(10, 11, 10)
     private val cream = Color.rgb(242, 233, 221)
@@ -45,7 +47,7 @@ internal class MuseScreen(
     private var voiceIndicator: VoiceIndicator? = null
     private val controlsGesture = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onLongPress(event: MotionEvent) {
-            if (listOf(avatar, clearHistory, latest).none {
+            if (listOf(avatar, clearHistory, latest, importToken).none {
                 it.isShown && event.x in it.left.toFloat()..it.right.toFloat() &&
                     event.y in it.top.toFloat()..it.bottom.toFloat()
             }) onControls()
@@ -86,7 +88,7 @@ internal class MuseScreen(
             false
         }
     }
-    private val hint = text("Hold the side button to talk", 12f, muted).apply {
+    private val hint = text("Hold the character to talk", 12f, muted).apply {
         gravity = Gravity.CENTER
         visibility = if (preferences.getBoolean("used_voice", false)) View.GONE else View.VISIBLE
     }
@@ -97,6 +99,36 @@ internal class MuseScreen(
     private val latest = IconButton(context, "Scroll to latest message", true).apply {
         visibility = View.GONE
         setOnClickListener { jumpToLatest() }
+    }
+    /** Big touch target shown only while no SDK token is stored (DeskPanel token-file import). */
+    private val importToken = TextView(context).apply {
+        text = "Import token file"
+        textSize = 19f
+        setTextColor(Color.rgb(10, 11, 10))
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        gravity = Gravity.CENTER
+        includeFontPadding = false
+        isClickable = true
+        isFocusable = true
+        contentDescription = "Import token file"
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(14).toFloat()
+            setColor(orange)
+        }
+        visibility = View.GONE
+        setOnClickListener { onImportToken() }
+    }
+    /** Always-visible build version (from package info, never hardcoded) for support/photos. */
+    private val versionLabel = text(
+        "v" + (try {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        } catch (_: Exception) { null } ?: "?"),
+        10f, muted,
+    ).apply {
+        gravity = Gravity.END
+        contentDescription = "App version $text"
     }
     private val volume = VolumeOverlay(context)
     private val dismissVolume = Runnable {
@@ -128,7 +160,9 @@ internal class MuseScreen(
         addView(hint)
         addView(clearHistory)
         addView(latest)
+        addView(importToken)
         addView(volume)
+        addView(versionLabel)
         showIdle()
     }
 
@@ -145,6 +179,10 @@ internal class MuseScreen(
         removeCallbacks(dismissVolume)
         volume.animate().cancel()
         volume.visibility = View.GONE
+    }
+
+    fun setImportTokenVisible(visible: Boolean) {
+        importToken.visibility = if (visible) View.VISIBLE else View.GONE
     }
 
     fun showIdle() {
@@ -174,8 +212,10 @@ internal class MuseScreen(
     fun showConversation(user: String?, answer: String, transcriptPending: Boolean = false) =
         showConversation(listOf(ConversationTurn(user, linkedMapOf("preview" to answer))), transcriptPending)
 
-    fun showConversation(history: List<ConversationTurn>, transcriptPending: Boolean = false) =
-        showTranscript(history, if (history.lastOrNull()?.user.isNullOrBlank() && transcriptPending) Phase.THINKING else null)
+    fun showConversation(history: List<ConversationTurn>, transcriptPending: Boolean = false,
+                         diagnostics: String? = null) =
+        showTranscript(history, if (history.lastOrNull()?.user.isNullOrBlank() && transcriptPending) Phase.THINKING else null,
+            diagnostics)
 
     fun setHistoryState(hasHistory: Boolean, canClear: Boolean) {
         clearHistory.visibility = if (hasHistory) View.VISIBLE else View.GONE
@@ -201,7 +241,7 @@ internal class MuseScreen(
         }
     }
 
-    private fun showTranscript(history: List<ConversationTurn>, indicator: Phase?) {
+    private fun showTranscript(history: List<ConversationTurn>, indicator: Phase?, diagnostics: String? = null) {
         voiceIndicator = indicator?.let { VoiceIndicator(it) }
         val transcript = SpannableStringBuilder()
         fun section(name: String, body: String, color: Int) {
@@ -218,6 +258,7 @@ internal class MuseScreen(
             if (active) voiceIndicator?.let { transcript.setSpan(it, transcript.length - 1, transcript.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
             if (!(active && indicator == Phase.LISTENING)) section("Muse", turn.answer.ifBlank { "…" }, orange)
         }
+        if (!diagnostics.isNullOrBlank()) section("Payload diag", diagnostics, muted)
         message.contentDescription = if (indicator == null) null else transcript.toString().replace("\uFFFC",
             if (indicator == Phase.LISTENING) "Recording. Release to send." else "Transcribing voice note.")
         updatingTranscript = true
@@ -253,7 +294,7 @@ internal class MuseScreen(
             Phase.QUIET -> "Muse. Hold to talk, then release to send. Tap for device controls."
         }
         if (phase != Phase.QUIET) {
-            if (!conversation && message.text.isBlank()) message.text = "Speak, then release the side button."
+            if (!conversation && message.text.isBlank()) message.text = "Speak, then release to send."
             showConversationArea()
         }
     }
@@ -304,7 +345,9 @@ internal class MuseScreen(
         hint.measure(exact(w - dp(20)), exact(dp(36)))
         clearHistory.measure(exact(dp(48)), exact(dp(48)))
         latest.measure(exact(dp(48)), exact(dp(48)))
+        importToken.measure(exact(w - dp(52)), exact(dp(60)))
         volume.measure(exact(w), exact(h))
+        versionLabel.measure(exact(dp(90)), exact(dp(18)))
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
@@ -325,7 +368,9 @@ internal class MuseScreen(
         hint.layout(dp(10), height - dp(53), width - dp(10), height - dp(17))
         clearHistory.layout(width - dp(62), dp(14), width - dp(14), dp(62))
         latest.layout((width - dp(48)) / 2, height - dp(68), (width + dp(48)) / 2, height - dp(20))
+        importToken.layout(dp(26), height - dp(92), width - dp(26), height - dp(32))
         volume.layout(0, 0, width, height)
+        versionLabel.layout(width - dp(100), height - dp(22), width - dp(10), height - dp(4))
         updateLatestButton()
     }
 
@@ -520,11 +565,12 @@ internal class MuseScreen(
         var compact = 0f
         var phase = Phase.QUIET
             set(value) { field = value; invalidate() }
-        private val bitmap = BitmapFactory.decodeResource(resources, R.drawable.muse_character)
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        // Original code-drawn character (cream speech bubble with a simple
+        // face, matching the launcher icon). Replaces the upstream muse-r1
+        // illustration, which is not covered by that project's MIT license.
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val image = RectF()
-        private val source = Rect()
-        private val portraitClip = Path()
+        private val bubble = Path()
         private var glow: RadialGradient? = null
 
         override fun performClick(): Boolean {
@@ -534,8 +580,6 @@ internal class MuseScreen(
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             super.onSizeChanged(w, h, oldw, oldh)
-            portraitClip.rewind()
-            portraitClip.addCircle(w / 2f, h / 2f, w * .38f, Path.Direction.CW)
             glow = RadialGradient(w / 2f, h / 2f, w / 2f, orange, Color.TRANSPARENT, Shader.TileMode.CLAMP)
         }
 
@@ -569,15 +613,7 @@ internal class MuseScreen(
                 paint.style = Paint.Style.FILL
                 paint.alpha = 255
             }
-            // The full plush body becomes the round, face-focused portrait as it shrinks.
-            val bw = bitmap.width.toFloat()
-            val bh = bitmap.height.toFloat()
-            source.set((bw * .19f * compact).toInt(), (bh * .13f * compact).toInt(),
-                (bw * (1 - .19f * compact)).toInt(), (bh * (1 - .25f * compact)).toInt())
-            canvas.save()
-            if (compact > .99f) canvas.clipPath(portraitClip)
-            canvas.drawBitmap(bitmap, source, image, paint)
-            canvas.restore()
+            drawCharacter(canvas)
             if (phase == Phase.SPEAKING) {
                 paint.color = orange
                 repeat(3) { index ->
@@ -588,6 +624,45 @@ internal class MuseScreen(
                 }
             }
             if (phase != Phase.QUIET && isShown) postInvalidateOnAnimation()
+        }
+
+        /** Cream speech bubble with a simple face, drawn from basic shapes. */
+        private fun drawCharacter(canvas: Canvas) {
+            val w = image.width()
+            val h = image.height()
+            val left = image.left + w * .14f
+            val right = image.right - w * .14f
+            val top = image.top + h * .20f
+            val bottom = image.bottom - h * .26f
+            val radius = w * .13f
+            paint.style = Paint.Style.FILL
+            paint.alpha = 255
+            paint.color = Color.rgb(245, 239, 227)
+            bubble.rewind()
+            bubble.moveTo(left + w * .16f, bottom - h * .02f)
+            bubble.lineTo(left + w * .10f, image.bottom - h * .08f)
+            bubble.lineTo(left + w * .34f, bottom - h * .02f)
+            bubble.close()
+            canvas.drawPath(bubble, paint)
+            canvas.drawRoundRect(left, top, right, bottom, radius, radius, paint)
+            val ink = Color.rgb(20, 24, 29)
+            paint.color = ink
+            val eyeY = top + (bottom - top) * .42f
+            canvas.drawCircle(left + (right - left) * .34f, eyeY, w * .035f, paint)
+            canvas.drawCircle(left + (right - left) * .66f, eyeY, w * .035f, paint)
+            paint.color = orange
+            val cheekY = top + (bottom - top) * .62f
+            canvas.drawCircle(left + (right - left) * .20f, cheekY, w * .030f, paint)
+            canvas.drawCircle(left + (right - left) * .80f, cheekY, w * .030f, paint)
+            paint.color = ink
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = w * .022f
+            paint.strokeCap = Paint.Cap.ROUND
+            val smile = RectF(
+                left + (right - left) * .40f, top + (bottom - top) * .48f,
+                left + (right - left) * .60f, top + (bottom - top) * .78f)
+            canvas.drawArc(smile, 20f, 140f, false, paint)
+            paint.style = Paint.Style.FILL
         }
     }
 }

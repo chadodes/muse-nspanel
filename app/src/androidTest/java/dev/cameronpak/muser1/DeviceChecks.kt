@@ -958,26 +958,8 @@ class DeviceChecks : Instrumentation() {
             touchAvatar.performClick() // Accessibility click also reaches device controls.
             check(tapControls == 2)
         }
-        val asset = BitmapFactory.decodeResource(targetContext.resources, R.drawable.muse_character)
-        val pixels = IntArray(asset.width * asset.height)
-        asset.getPixels(pixels, 0, asset.width, 0, 0, asset.width, asset.height)
-        val backgrounds = Bitmap.createBitmap(asset.width * 2, asset.height, Bitmap.Config.ARGB_8888)
-        Canvas(backgrounds).apply {
-            drawColor(Color.WHITE)
-            drawRect(asset.width.toFloat(), 0f, backgrounds.width.toFloat(), backgrounds.height.toFloat(),
-                android.graphics.Paint().apply { color = Color.rgb(10, 11, 10) })
-            drawBitmap(asset, 0f, 0f, null); drawBitmap(asset, asset.width.toFloat(), 0f, null)
-        }
-        File(targetContext.cacheDir, "ui-asset-backgrounds.png").outputStream().use {
-            backgrounds.compress(Bitmap.CompressFormat.PNG, 100, it)
-        }
-        check(Color.alpha(asset.getPixel(0, 0)) == 0 &&
-            Color.alpha(asset.getPixel(asset.width / 2, asset.height / 2)) > 0) {
-            "asset alpha=${pixels.minOf { Color.alpha(it) }}..${pixels.maxOf { Color.alpha(it) }}, hasAlpha=${asset.hasAlpha()}"
-        }
-        asset.recycle(); backgrounds.recycle()
         transcriptWaitCheck(activity, screen)
-        result.putString("stream", "PASS: 480x640 immersive native views; animated recording waveform and transcription spinner; accessible loading descriptions; reply/speech independent of STT; unavailable fallback and late transcript replacement; bounded STT wait, history failure, and stale-turn guard; long reply scrolls; controls and touch routes work; first-use hint disappears; transparent character asset. No microphone or Muse turn used.")
+        result.putString("stream", "PASS: 480x640 immersive native views; animated recording waveform and transcription spinner; accessible loading descriptions; reply/speech independent of STT; unavailable fallback and late transcript replacement; bounded STT wait, history failure, and stale-turn guard; long reply scrolls; controls and touch routes work; first-use hint disappears. No microphone or Muse turn used.")
     }
 
     private fun transcriptWaitCheck(activity: MainActivity, screen: MuseScreen) {

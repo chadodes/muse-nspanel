@@ -61,11 +61,20 @@ class CredentialStore(private val context: Context) {
     @Synchronized fun importPendingToken() {
         val pending = File(context.filesDir, "pending-sdk-token")
         if (!pending.exists()) return
-        try {
-            val token = pending.readText().trim()
-            require(token.isNotBlank() && token.length <= 16384)
-            write(read().put("sdk_token", token))
-        } finally { pending.delete() }
+        try { importToken(pending.readText()) } finally { pending.delete() }
+    }
+
+    /**
+     * Store an SDK token handed in by the user (e.g. read from a file they
+     * transferred to the device). Same encrypted store as every other
+     * credential; the token is never logged or displayed.
+     */
+    @Synchronized fun importToken(raw: String) {
+        val token = raw.trim()
+        require(token.length in 16..16384 && token.none { it.isWhitespace() }) {
+            "That file doesn't look like an SDK token."
+        }
+        write(read().put("sdk_token", token))
     }
 
     @Synchronized fun sdkToken(): String? = read().optString("sdk_token").takeIf { it.isNotBlank() }

@@ -22,6 +22,7 @@ class MuseConnection(
     private val onStatus: (String) -> Unit,
     private val onReply: (messageId: String, text: String, done: Boolean) -> Unit,
     private val onUserTranscript: (String) -> Unit = {},
+    private val onDiagnostics: (PayloadDiagnostics.Summary) -> Unit = {},
 ) {
     private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
         .connectTimeout(15, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
@@ -34,12 +35,13 @@ class MuseConnection(
     private var noise: NoiseCipherPair? = null
     private var subscription = 0L
     private var closed = false
-    private val replies = ReplyTracker(onUserTranscript, onReply)
+    private val replies = ReplyTracker(onUserTranscript, onDiagnostics, onReply)
     private var transcriptAfterSeq = 0L
 
     private class Vm(val token: String, val id: String)
     private class Stream(val path: String, val complete: CompletableDeferred<Unit>?, val limit: Int) {
         var status = 0
+        var diagnosed = false
         val body = ByteArrayOutputStream()
         var total = 0
     }
@@ -276,6 +278,10 @@ class MuseConnection(
         when (val value = frame.value) {
             is ApplicationResponse -> {
                 stream.status = value.status
+                if (!stream.diagnosed) {
+                    stream.diagnosed = true
+                    onDiagnostics(PayloadDiagnostics.streamSummary(stream.path, value.status, value.headers.map { it.key to it.value }, value.body.size))
+                }
                 append(stream, value.body)
                 if (value.status !in 200..299) { finish(frame.streamId, stream); return }
                 if (stream.path == "/chat/subscribe") { consumeLines(stream); stream.complete?.complete(Unit) }

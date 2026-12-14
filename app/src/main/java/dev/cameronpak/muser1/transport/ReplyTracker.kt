@@ -6,6 +6,7 @@ import org.json.JSONObject
 /** Bind subscription events to the acknowledged user turn, including replies that precede its ack. */
 internal class ReplyTracker(
     private val onUserTranscript: (String) -> Unit = {},
+    private val onDiagnostics: (PayloadDiagnostics.Summary) -> Unit = {},
     private val onReply: (String, String, Boolean) -> Unit,
 ) {
     private var active = false
@@ -20,11 +21,20 @@ internal class ReplyTracker(
     private val lengths = mutableMapOf<String, Int>()
     private val pending = mutableListOf<JSONObject>()
     private var userText: String? = null
+    private val diagSignatures = mutableSetOf<String>()
 
-    fun begin() { active = true; acked = false; userMessageId = null; userText = null; userIds.clear(); messageIds.clear(); finished.clear(); lengths.clear(); pending.clear() }
+    // Structure-only payload diagnostics: each distinct event shape once per turn.
+    private fun diagnose(event: String, json: JSONObject) {
+        if (!active || diagSignatures.size >= 32) return
+        val summary = PayloadDiagnostics.summarize(event, json)
+        if (diagSignatures.add(PayloadDiagnostics.signature(summary))) onDiagnostics(summary)
+    }
+
+    fun begin() { active = true; acked = false; userMessageId = null; userText = null; userIds.clear(); messageIds.clear(); finished.clear(); lengths.clear(); pending.clear(); diagSignatures.clear() }
     fun cancel() { active = false; pending.clear() }
     fun ack(text: String) {
         val json = JSONObject(text)
+        diagnose("ack", json)
         val payload = json.optJSONObject("result") ?: json
         userMessageId = payload.optString("message_id").takeIf { it.isNotBlank() }
         listOf("message_id", "reply_to_message_id").map { payload.optString(it) }.filter { it.isNotBlank() }.forEach(userIds::add)
@@ -35,7 +45,8 @@ internal class ReplyTracker(
     fun event(text: String) {
         if (text.isBlank()) return
         val json = try { JSONObject(text) } catch (_: Exception) { throw ProtocolException("invalid subscription event") }
-        if (json.optString("type") != "event") return
+        if (json.optString("type") != "event") { diagnose("non-event", json); return }
+        diagnose(json.optString("event").ifBlank { "(unnamed)" }, json)
         val seq = json.optLong("seq", 0)
         // message.user uses the stored chat sequence, which can precede live status/snapshot sequences.
         // Bind it by the acknowledged ID and deduplicate its text instead of the subscription cursor.
